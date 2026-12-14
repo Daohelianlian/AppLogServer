@@ -8,7 +8,8 @@ const mysql = require('mysql2/promise');
 const families = ['tbl_applog', 'tbl_oldapplog', 'tbl_loginlog', 'tbl_actionlog'];
 const scriptTable = 'tbl_chorme_js_list';
 const archiveSchema = 'logs_cloud_124_archive';
-const batchSize = 200;
+const batchSize = 500;
+const writeBudget = 4 * 1024 * 1024;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const hashRows = (rows) => sha(JSON.stringify(rows));
@@ -123,6 +124,22 @@ async function storeBatch(target, name, sourceName, key, rows) {
   return String(keys.at(-1));
 }
 
+function* writeChunks(rows) {
+  let chunk = [];
+  let bytes = 0;
+  for (const row of rows) {
+    const size = Buffer.byteLength(JSON.stringify(row));
+    if (chunk.length && bytes + size > writeBudget) {
+      yield chunk;
+      chunk = [];
+      bytes = 0;
+    }
+    chunk.push(row);
+    bytes += size;
+  }
+  if (chunk.length) yield chunk;
+}
+
 async function archiveTable(source, target, sourceName, report, save) {
   const family = sourceName.replace(/_\d{6}$/, '').toLowerCase();
   const description = await describe(source, sourceName);
@@ -143,7 +160,9 @@ async function archiveTable(source, target, sourceName, report, save) {
   let copied = Number(state.copied);
   let lastUpdate = 0;
   const progress = async () => {
-    report.progress = { sourceTable: sourceName, archiveTable: name, cursor, copied, cutoff };
+    const state = { sourceTable: sourceName, archiveTable: name, cursor, copied, cutoff };
+    report.inFlight[sourceName] = state;
+    report.progress = state;
     await save();
     lastUpdate = Date.now();
   };
@@ -156,8 +175,10 @@ async function archiveTable(source, target, sourceName, report, save) {
       [cursor, cutoff],
     ));
     if (!rows.length) break;
-    cursor = await storeBatch(target, name, sourceName, key, rows);
-    copied += rows.length;
+    for (const chunk of writeChunks(rows)) {
+      cursor = await storeBatch(target, name, sourceName, key, chunk);
+      copied += chunk.length;
+    }
     if (Date.now() - lastUpdate >= 4000) await progress();
   }
   const [origin] = await whileSameGeneration(source, sourceName, description, () => query(
@@ -174,7 +195,6 @@ async function archiveTable(source, target, sourceName, report, save) {
   report.tables[sourceName] = {
     archiveTable: name, cutoff, sourceRows: String(origin.n), localRows: String(destination.n), verifiedAt: now(),
   };
-  report.progress = null;
 }
 
 async function backupScripts(source, target, directory) {
@@ -225,13 +245,57 @@ function options(config) {
   };
 }
 
+async function connect(config) {
+  const connection = await mysql.createConnection(options(config));
+  try {
+    await connection.query("SET SESSION time_zone = '+08:00'");
+    return connection;
+  } catch (cause) {
+    await connection.end().catch(() => {});
+    throw cause;
+  }
+}
+
+async function copyFamily(config, names, report, save) {
+  let source;
+  let target;
+  try {
+    source = await connect({ ...config.source, database: 'logs', compress: true });
+    target = await connect({ ...config.target, database: archiveSchema });
+    for (const name of names) {
+      try {
+        await archiveTable(source, target, name, report, save);
+      } catch (cause) {
+        report.errors[name] = code(cause);
+      } finally {
+        delete report.inFlight[name];
+        report.progress = Object.values(report.inFlight).at(-1) || null;
+      }
+      await save();
+    }
+  } catch (cause) {
+    for (const name of names) {
+      report.errors[name] ||= code(cause);
+    }
+    await save();
+  } finally {
+    await source?.end().catch(() => {});
+    await target?.end().catch(() => {});
+  }
+}
+
 async function run() {
   const directory = path.resolve(process.env.ARCHIVE_DIRECTORY || './private');
   await fs.mkdir(directory, { recursive: true });
   const status = path.join(directory, 'archive-status.json');
   const config = JSON.parse((await fs.readFile(path.join(directory, 'archive.private.json'), 'utf8')).replace(/^\uFEFF/, ''));
-  const report = { schema: archiveSchema, phase: 'starting', tables: {}, errors: {}, progress: null };
-  const save = () => atomic(status, JSON.stringify({ ...report, updatedAt: now() }, null, 2));
+  const report = { schema: archiveSchema, phase: 'starting', tables: {}, errors: {}, progress: null, inFlight: {} };
+  let pendingStatus = Promise.resolve();
+  const save = () => {
+    const content = JSON.stringify({ ...report, updatedAt: now() }, null, 2);
+    pendingStatus = pendingStatus.catch(() => {}).then(() => atomic(status, content));
+    return pendingStatus;
+  };
   let stop = false;
   process.on('SIGINT', () => { stop = true; });
   process.on('SIGTERM', () => { stop = true; });
@@ -240,25 +304,19 @@ async function run() {
     let source;
     let target;
     try {
-      source = await mysql.createConnection(options({ ...config.source, database: 'logs', compress: true }));
-      target = await mysql.createConnection(options(config.target));
-      await source.query("SET SESSION time_zone = '+08:00'");
-      await target.query("SET SESSION time_zone = '+08:00'");
+      source = await connect({ ...config.source, database: 'logs', compress: true });
+      target = await connect(config.target);
       await initialize(target);
       const [lock] = await query(target, "SELECT GET_LOCK('AppLogServer.124.archive',0) AS acquired");
       if (Number(lock.acquired) !== 1) throw error('ARCHIVE_ALREADY_RUNNING');
       if (!report.scripts) report.scripts = await backupScripts(source, target, directory);
       if (!report.accounts) report.accounts = await backupAccounts(source, target, directory);
       const sources = (await query(source, 'SHOW TABLES')).map((row) => Object.values(row)[0]);
-      const order = [...families, ...sources.filter((name) =>
-        families.some((family) => new RegExp('^' + family + '_\\d{6}$').test(name)))];
+      const groups = families.map((family) => [family, ...sources.filter((name) =>
+        new RegExp('^' + family + '_\\d{6}$').test(name))]);
       report.errors = {};
       report.phase = 'copying';
-      for (const name of order) {
-        try { await archiveTable(source, target, name, report, save); }
-        catch (cause) { report.errors[name] = code(cause); report.progress = null; }
-        await save();
-      }
+      await Promise.all(groups.map((names) => copyFamily(config, names, report, save)));
       report.phase = Object.keys(report.errors).length ? 'retrying' : 'verified';
       if (report.phase === 'verified') report.completedAt = now();
     } catch (cause) {
