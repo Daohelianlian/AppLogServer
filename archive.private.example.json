@@ -1,0 +1,16 @@
+{
+  "source": {
+    "host": "124.221.98.52",
+    "port": 3306,
+    "database": "logs",
+    "user": "archive_reader",
+    "password": ""
+  },
+  "target": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "database": "logs",
+    "user": "archive_writer",
+    "password": ""
+  }
+}

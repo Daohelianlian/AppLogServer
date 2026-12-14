@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.*
+!.env.example
+private/
+*.private.*
+!archive.private.example.json
+*.log
